@@ -1,7 +1,8 @@
+use fs2::FileExt;
+use leta_fs::normalize_path;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -22,11 +23,7 @@ impl ConfigLock {
             .create(true)
             .truncate(true)
             .open(&lock_path)?;
-        let fd = file.as_raw_fd();
-        let result = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        file.lock_exclusive()?;
         Ok(ConfigLock { _file: file })
     }
 }
@@ -176,14 +173,14 @@ impl Config {
     }
 
     pub fn get_best_workspace_root(&self, path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = normalize_path(path);
 
         let mut best: Option<PathBuf> = None;
         let mut best_len = 0;
 
         for root_str in &self.workspaces.roots {
             let root = PathBuf::from(root_str);
-            let root = root.canonicalize().unwrap_or(root);
+            let root = normalize_path(&root);
 
             if path.starts_with(&root) {
                 let len = root.as_os_str().len();
@@ -199,10 +196,10 @@ impl Config {
         }
 
         if let Some(cwd) = cwd {
-            let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            let cwd = normalize_path(cwd);
             for root_str in &self.workspaces.roots {
                 let root = PathBuf::from(root_str);
-                let root = root.canonicalize().unwrap_or(root);
+                let root = normalize_path(&root);
 
                 if cwd.starts_with(&root) {
                     let len = root.as_os_str().len();

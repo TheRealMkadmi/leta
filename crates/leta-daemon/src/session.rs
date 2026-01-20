@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use fastrace::trace;
 use leta_config::Config;
-use leta_fs::{get_language_id, path_to_uri, read_file_content};
+use leta_fs::{get_language_id, normalize_path, path_to_uri, read_file_content};
 use leta_lsp::LspClient;
 use leta_servers::{get_server_env, get_server_for_file, get_server_for_language, ServerConfig};
 use serde_json::Value;
@@ -400,9 +400,7 @@ impl Session {
         workspace_root: &Path,
         server_config: &'static ServerConfig,
     ) -> Result<WorkspaceHandle<'_>, String> {
-        let workspace_root = workspace_root
-            .canonicalize()
-            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let workspace_root = normalize_path(workspace_root);
 
         // Get or create a per-workspace/server lock to prevent concurrent starts
         let startup_lock = {
@@ -458,9 +456,7 @@ impl Session {
     #[allow(dead_code)]
     #[trace]
     pub async fn get_workspace_for_file(&self, file_path: &Path) -> Option<WorkspaceHandle<'_>> {
-        let file_path = file_path
-            .canonicalize()
-            .unwrap_or_else(|_| file_path.to_path_buf());
+        let file_path = normalize_path(file_path);
         let config = self.config.read().await;
         let server_config = get_server_for_file(&file_path, Some(&config))?;
 
@@ -499,7 +495,7 @@ impl Session {
 
     #[trace]
     pub async fn restart_workspace(&self, root: &Path) -> Result<Vec<String>, String> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = normalize_path(root);
         let mut workspaces = self.workspaces.write().await;
 
         let mut restarted = Vec::new();
@@ -515,7 +511,7 @@ impl Session {
 
     #[trace]
     pub async fn remove_workspace(&self, root: &Path) -> Result<Vec<String>, String> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = normalize_path(root);
         let mut workspaces = self.workspaces.write().await;
 
         let mut stopped = Vec::new();

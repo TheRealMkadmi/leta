@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use leta_config::{get_log_dir, get_socket_path, is_daemon_running, Config};
+use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ToNsName};
+use leta_config::{get_log_dir, get_socket_name, is_daemon_running, Config};
+use leta_fs::normalize_path;
 use leta_output::*;
 use leta_types::{DEFAULT_HEAD_LIMIT, *};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 static PROFILING_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -244,6 +245,13 @@ enum WorkspaceCommands {
     Info,
 }
 
+async fn connect_to_daemon() -> Result<LocalSocketStream> {
+    let socket_name = get_socket_name();
+    let name = socket_name.to_ns_name::<GenericNamespaced>()?;
+    let stream = LocalSocketStream::connect(name).await?;
+    Ok(stream)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let total_start = profile_start("total");
@@ -406,14 +414,16 @@ fn handle_help_all() -> Result<()> {
 }
 
 async fn ensure_daemon_running() -> Result<()> {
-    let socket_path = get_socket_path();
-
-    if can_connect_to_daemon(&socket_path).await {
+    if can_connect_to_daemon().await {
         return Ok(());
     }
 
     let exe = std::env::current_exe()?;
-    let daemon_exe = exe.parent().unwrap().join("leta-daemon");
+    let daemon_exe = exe.parent().unwrap().join(if cfg!(windows) {
+        "leta-daemon.exe"
+    } else {
+        "leta-daemon"
+    });
 
     Command::new(&daemon_exe)
         .stdin(Stdio::null())
@@ -423,7 +433,7 @@ async fn ensure_daemon_running() -> Result<()> {
         .spawn()?;
 
     for _ in 0..100 {
-        if can_connect_to_daemon(&socket_path).await {
+        if can_connect_to_daemon().await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -432,11 +442,8 @@ async fn ensure_daemon_running() -> Result<()> {
     Err(anyhow!("Failed to start daemon"))
 }
 
-async fn can_connect_to_daemon(socket_path: &std::path::Path) -> bool {
-    if !socket_path.exists() {
-        return false;
-    }
-    tokio::net::UnixStream::connect(socket_path).await.is_ok()
+async fn can_connect_to_daemon() -> bool {
+    connect_to_daemon().await.is_ok()
 }
 
 struct DaemonResponse {
@@ -481,12 +488,11 @@ async fn send_streaming_request<F>(
 where
     F: FnMut(StreamMessage),
 {
-    let socket_path = get_socket_path();
+    let stream = tokio::time::timeout(Duration::from_secs(5), connect_to_daemon())
+        .await
+        .map_err(|_| anyhow!("Timeout connecting to daemon"))??;
 
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket_path))
-            .await
-            .map_err(|_| anyhow!("Timeout connecting to daemon"))??;
+    let (mut reader, mut writer) = stream.split();
 
     let mut request = serde_json::to_vec(&json!({
         "method": method,
@@ -496,14 +502,14 @@ where
     }))?;
     request.push(b'\n');
 
-    stream.write_all(&request).await?;
+    writer.write_all(&request).await?;
 
-    let mut reader = tokio::io::BufReader::new(stream);
+    let mut buf_reader = BufReader::new(&mut reader);
     let mut line = String::new();
 
     loop {
         line.clear();
-        let n = tokio::time::timeout(Duration::from_secs(120), reader.read_line(&mut line))
+        let n = tokio::time::timeout(Duration::from_secs(120), buf_reader.read_line(&mut line))
             .await
             .map_err(|_| anyhow!("Timeout waiting for daemon response (method: {})", method))??;
 
@@ -531,12 +537,11 @@ async fn send_request_with_profile(
     params: Value,
     profile: bool,
 ) -> Result<DaemonResponse> {
-    let socket_path = get_socket_path();
+    let stream = tokio::time::timeout(Duration::from_secs(5), connect_to_daemon())
+        .await
+        .map_err(|_| anyhow!("Timeout connecting to daemon"))??;
 
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket_path))
-            .await
-            .map_err(|_| anyhow!("Timeout connecting to daemon"))??;
+    let (mut reader, mut writer) = stream.split();
 
     let mut request = serde_json::to_vec(&json!({
         "method": method,
@@ -545,13 +550,13 @@ async fn send_request_with_profile(
     }))?;
     request.push(b'\n');
 
-    stream.write_all(&request).await?;
-    stream.shutdown().await?;
+    writer.write_all(&request).await?;
+    writer.shutdown().await?;
 
     let mut response_data = Vec::new();
     tokio::time::timeout(
         Duration::from_secs(120),
-        stream.read_to_end(&mut response_data),
+        reader.read_to_end(&mut response_data),
     )
     .await
     .map_err(|_| anyhow!("Timeout waiting for daemon response (method: {})", method))??;
@@ -595,7 +600,7 @@ fn get_workspace_root(config: &Config) -> Result<PathBuf> {
 
 fn get_workspace_root_for_path(config: &Config, path: &Path) -> Result<PathBuf> {
     let cwd = std::env::current_dir()?;
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = normalize_path(path);
     config
         .get_best_workspace_root(&path, Some(&cwd))
         .ok_or_else(|| {
@@ -719,7 +724,7 @@ async fn handle_daemon_command(command: DaemonCommands) -> Result<()> {
             if is_daemon_running() {
                 send_request("shutdown", json!({})).await?;
                 for _ in 0..50 {
-                    if !get_socket_path().exists() {
+                    if !can_connect_to_daemon().await {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -750,11 +755,11 @@ async fn handle_workspace_command(command: WorkspaceCommands) -> Result<()> {
     match command {
         WorkspaceCommands::Add { path } => {
             let workspace_root = if let Some(path) = path {
-                PathBuf::from(path).canonicalize()?
+                normalize_path(&PathBuf::from(path))
             } else {
                 let cwd = std::env::current_dir()?;
                 let detected = leta_config::detect_workspace_root(&cwd);
-                detected.unwrap_or(cwd)
+                normalize_path(&detected.unwrap_or(cwd))
             };
 
             ensure_daemon_running().await?;
@@ -776,7 +781,7 @@ async fn handle_workspace_command(command: WorkspaceCommands) -> Result<()> {
         }
         WorkspaceCommands::Remove { path } => {
             let workspace_root = if let Some(path) = path {
-                PathBuf::from(path).canonicalize()?
+                normalize_path(&PathBuf::from(path))
             } else {
                 get_workspace_root(&config)?
             };
@@ -796,7 +801,7 @@ async fn handle_workspace_command(command: WorkspaceCommands) -> Result<()> {
         }
         WorkspaceCommands::Restart { path } => {
             let workspace_root = if let Some(path) = path {
-                PathBuf::from(path).canonicalize()?
+                normalize_path(&PathBuf::from(path))
             } else {
                 get_workspace_root(&config)?
             };
@@ -1005,7 +1010,7 @@ async fn handle_files(
         head,
     } = opts;
     let (workspace_root, subpath) = if let Some(ref path) = path {
-        let target = PathBuf::from(path).canonicalize()?;
+        let target = normalize_path(&PathBuf::from(path));
         let workspace_root = get_workspace_root_for_path(config, &target)?;
         (workspace_root, Some(target.to_string_lossy().to_string()))
     } else {
@@ -1500,7 +1505,7 @@ async fn handle_mv(
     old_path: String,
     new_path: String,
 ) -> Result<()> {
-    let old_path = PathBuf::from(&old_path).canonicalize()?;
+    let old_path = normalize_path(&PathBuf::from(&old_path));
     // new_path doesn't exist yet, so we resolve it relative to current dir
     let new_path = std::env::current_dir()?.join(&new_path);
     let workspace_root = get_workspace_root_for_path(config, &old_path)?;

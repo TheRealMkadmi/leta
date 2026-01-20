@@ -32,7 +32,7 @@ walkdir = { workspace = true }
 jwalk = { workspace = true }
 rayon = { workspace = true }
 anyhow = { workspace = true }
-libc = "0.2"
 blake3 = { workspace = true }
 ignore.workspace = true
 fastrace = { version = "0.7", features = ["enable"] }
+interprocess = { workspace = true }

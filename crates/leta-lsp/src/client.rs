@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use fastrace::trace;
+use leta_fs::path_to_uri;
 use lsp_types::{
     ClientCapabilities, InitializeParams, InitializeResult, InitializedParams, NumberOrString,
     ProgressParams, ProgressParamsValue, ServerCapabilities, Uri, WorkDoneProgress,
@@ -146,7 +147,7 @@ impl LspClient {
         let stdout = process.stdout.take().expect("Failed to get stdout");
         let stderr = process.stderr.take();
 
-        let workspace_uri: Uri = format!("file://{}", workspace_root.display())
+        let workspace_uri: Uri = path_to_uri(workspace_root)
             .parse()
             .map_err(|_| LspProtocolError::InvalidHeader("Invalid workspace path".to_string()))?;
 

@@ -6,7 +6,7 @@ use fastrace::collector::Config as FastraceConfig;
 use fastrace::prelude::*;
 use fastrace::trace;
 use leta_config::Config;
-use leta_fs::get_language_id;
+use leta_fs::{get_language_id, normalize_path};
 use leta_servers::get_server_for_language;
 use leta_types::{AddWorkspaceParams, AddWorkspaceResult};
 use tokio::sync::Semaphore;
@@ -63,9 +63,7 @@ pub async fn handle_add_workspace(
     ctx: &HandlerContext,
     params: AddWorkspaceParams,
 ) -> Result<AddWorkspaceResult, String> {
-    let workspace_root = PathBuf::from(&params.workspace_root)
-        .canonicalize()
-        .map_err(|e| format!("Invalid path: {}", e))?;
+    let workspace_root = normalize_path(&PathBuf::from(&params.workspace_root));
     let workspace_str = workspace_root.to_string_lossy().to_string();
 
     let config = Config::load().map_err(|e| e.to_string())?;

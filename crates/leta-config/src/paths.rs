@@ -1,10 +1,11 @@
+use fs2::FileExt;
 use std::fs::File;
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
 pub fn get_config_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("leta")
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("leta")
 }
 
 pub fn get_config_path() -> PathBuf {
@@ -12,8 +13,9 @@ pub fn get_config_path() -> PathBuf {
 }
 
 pub fn get_cache_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".cache").join("leta")
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("leta")
 }
 
 pub fn get_log_dir() -> PathBuf {
@@ -22,6 +24,15 @@ pub fn get_log_dir() -> PathBuf {
 
 pub fn get_socket_path() -> PathBuf {
     get_cache_dir().join("daemon.sock")
+}
+
+pub fn get_socket_name() -> String {
+    let socket_path = get_socket_path();
+    socket_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("leta.sock")
+        .to_string()
 }
 
 pub fn get_pid_path() -> PathBuf {
@@ -59,7 +70,26 @@ fn is_process_running(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_process_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let result = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        result != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_process_running(_pid: u32) -> bool {
     false
 }
@@ -115,12 +145,9 @@ impl DaemonLock {
             Err(_) => return None,
         };
 
-        let fd = file.as_raw_fd();
-        let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            Some(DaemonLock { _file: file })
-        } else {
-            None
+        match file.try_lock_exclusive() {
+            Ok(()) => Some(DaemonLock { _file: file }),
+            Err(_) => None,
         }
     }
 }

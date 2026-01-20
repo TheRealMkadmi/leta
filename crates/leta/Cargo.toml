@@ -21,6 +21,7 @@ leta-types = { workspace = true }
 leta-config = { workspace = true }
 leta-output = { workspace = true }
 leta-daemon = { workspace = true }
+leta-fs = { workspace = true }
 
 clap = { workspace = true }
 tokio = { workspace = true }
@@ -29,6 +30,7 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 globset = { workspace = true }
 glob = "0.3"
+interprocess = { workspace = true }
 
 [features]
 default = []

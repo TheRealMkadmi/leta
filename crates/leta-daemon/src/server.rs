@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use fastrace::collector::Config as FastraceConfig;
 use fastrace::prelude::*;
+use interprocess::local_socket::{tokio::prelude::*, GenericNamespaced, ListenerOptions, ToNsName};
 use leta_cache::LmdbCache;
-use leta_config::{get_pid_path, get_socket_path, remove_pid, write_pid, Config};
+use leta_config::{get_pid_path, get_socket_name, get_socket_path, remove_pid, write_pid, Config};
 use leta_types::*;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info};
 
@@ -53,7 +53,11 @@ impl DaemonServer {
             std::fs::remove_file(&socket_path)?;
         }
 
-        let listener = UnixListener::bind(&socket_path)?;
+        let socket_name = get_socket_name();
+        let name = socket_name.to_ns_name::<GenericNamespaced>()?;
+
+        let listener = ListenerOptions::new().name(name).create_tokio()?;
+
         write_pid(&pid_path, std::process::id())?;
 
         info!("Daemon started, listening on {}", socket_path.display());
@@ -65,7 +69,7 @@ impl DaemonServer {
             tokio::select! {
                 result = listener.accept() => {
                     match result {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             let server = Arc::clone(&server);
                             tokio::spawn(async move {
                                 if let Err(e) = server.handle_client(stream).await {
@@ -94,12 +98,13 @@ impl DaemonServer {
     }
 
     #[trace]
-    async fn handle_client(&self, mut stream: UnixStream) -> anyhow::Result<()> {
+    async fn handle_client(&self, stream: LocalSocketStream) -> anyhow::Result<()> {
+        let (mut reader, mut writer) = stream.split();
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
 
         loop {
-            let n = stream.read(&mut buf).await?;
+            let n = reader.read(&mut buf).await?;
             if n == 0 {
                 break;
             }
@@ -134,7 +139,7 @@ impl DaemonServer {
         );
 
         if stream_mode && (method == "grep" || method == "files") {
-            self.handle_streaming(&ctx, method, params, profile, &mut stream)
+            self.handle_streaming(&ctx, method, params, profile, &mut writer)
                 .await?;
         } else {
             let response = if profile {
@@ -143,22 +148,22 @@ impl DaemonServer {
                 self.dispatch(&ctx, method, params).await
             };
 
-            stream
+            writer
                 .write_all(serde_json::to_vec(&response)?.as_slice())
                 .await?;
         }
 
-        stream.shutdown().await?;
+        writer.shutdown().await?;
         Ok(())
     }
 
-    async fn handle_streaming(
+    async fn handle_streaming<W: AsyncWriteExt + Unpin>(
         &self,
         ctx: &HandlerContext,
         method: &str,
         params: Value,
         profile: bool,
-        stream: &mut UnixStream,
+        writer: &mut W,
     ) -> anyhow::Result<()> {
         if profile {
             ctx.cache_stats.reset();
@@ -206,13 +211,13 @@ impl DaemonServer {
                 StreamMessage::Error { message } => {
                     let mut line = serde_json::to_vec(&StreamMessage::Error { message })?;
                     line.push(b'\n');
-                    stream.write_all(&line).await?;
+                    writer.write_all(&line).await?;
                     return Ok(());
                 }
                 msg => {
                     let mut line = serde_json::to_vec(&msg)?;
                     line.push(b'\n');
-                    stream.write_all(&line).await?;
+                    writer.write_all(&line).await?;
                 }
             }
         }
@@ -228,7 +233,7 @@ impl DaemonServer {
             }
             let mut line = serde_json::to_vec(&StreamMessage::Done(done))?;
             line.push(b'\n');
-            stream.write_all(&line).await?;
+            writer.write_all(&line).await?;
         }
 
         Ok(())
